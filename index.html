@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>Daily YouTube Channels Goal — Offline (Multi-User, Encrypted)</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background:#f0f2f5;color:#333;margin:0;padding:20px;display:flex;justify-content:center}
+    .container{width:100%;max-width:1000px}
+    h1,h2{color:#1c1e21;text-align:center}
+    .card{background:#fff;border-radius:8px;padding:20px;margin-bottom:20px;box-shadow:0 2px 4px rgba(0,0,0,.1)}
+    .grid-form,.report-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:15px;align-items:end}
+    input,select{width:100%;padding:10px;border:1px solid #ddd;border-radius:6px;box-sizing:border-box;font-size:16px}
+    .btn{padding:10px 14px;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:14px;color:#fff;text-align:center}
+    .btn-add{background:#1877f2}.btn-update{background:#42b72a}.btn-cancel{background:#606770}.btn-delete{background:#f02849}
+    .btn-edit{background:#ffc107;color:#333}.btn-report{background:#673ab7}.btn-data{background:#009688}
+    .channel-list .channel-item{display:grid;grid-template-columns:1fr 2fr;gap:20px;align-items:start;border-top:1px solid #eee;padding-top:15px;margin-top:15px}
+    .time-inputs-container{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+    .time-input-group{display:flex;flex-direction:column}
+    .time-input-group label{margin-bottom:5px;font-size:14px;color:#606770}
+    .tabs{display:flex;justify-content:center;margin-bottom:20px;flex-wrap:wrap;gap:8px}
+    .tab-btn{background:#ddd;color:#333;padding:10px 20px;border:none;cursor:pointer;border-radius:6px;font-weight:700}
+    .tab-btn.active{background:#1877f2;color:#fff}
+    .tab-content{display:none}.tab-content.active{display:block}
+    .status-badge{padding:10px;border-radius:6px;font-weight:700;color:#fff;text-align:center;margin-top:10px}
+    .status-pending{background:#f02849}.status-progress{background:#ffc107;color:#333}.status-done{background:#42b72a}
+    .topbar{position:fixed;left:10px;top:10px;display:flex;gap:6px;z-index:9999;flex-wrap:wrap}
+    .pill{background:#fff;border-radius:999px;padding:6px 10px;box-shadow:0 1px 4px rgba(0,0,0,.1);font-size:12px}
+    .muted{color:#606770}
+    @media (max-width:700px){.channel-list .channel-item{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+
+<!-- Offline Auth/Admin Controls -->
+<div class="topbar">
+  <button id="btn-setup-admin" class="btn btn-data" type="button">Setup Admin</button>
+  <button id="btn-signup" class="btn btn-add" type="button">Sign Up</button>
+  <button id="btn-login" class="btn btn-update" type="button">Log In</button>
+  <button id="btn-logout" class="btn btn-cancel" type="button" style="display:none">Log Out</button>
+  <button id="btn-admin-users" class="btn btn-edit" type="button" style="display:none">Admin: Users</button>
+  <span id="whoami" class="pill muted">Not signed in</span>
+</div>
+
+<div class="container" style="margin-top:60px">
+  <h1>Daily YouTube Channels Goal (Offline)</h1>
+
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="daily-tracker">Daily Task</button>
+    <button class="tab-btn" role="tab" data-tab="manage-channels">Channels</button>
+    <button class="tab-btn" role="tab" data-tab="reports">Reports</button>
+    <button class="tab-btn" role="tab" data-tab="data-management">Backup</button>
+  </div>
+
+  <div id="daily-tracker" class="tab-content active"></div>
+  <div id="manage-channels" class="tab-content"></div>
+  <div id="reports" class="tab-content"></div>
+  <div id="data-management" class="tab-content"></div>
+</div>
+
+<script>
+/* =========================
+   Crypto & Storage Helpers
+   ========================= */
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64e = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const b64d = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
+function getLS(k, fb=null){ try{const v=localStorage.getItem(k); return v?JSON.parse(v):fb;}catch{return fb;} }
+function setLS(k, obj){ localStorage.setItem(k, JSON.stringify(obj)); }
+
+// Date helpers (local, no UTC drift)
+const pad = n => String(n).padStart(2,'0');
+const toYMD = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const parseYMD = s => { const [y,m,d]=s.split('-').map(Number); return new Date(y, m-1, d); };
+
+// Derive AES key from password
+async function deriveKey(password, saltB64=null, iterations=200000){
+  const salt = saltB64 ? b64d(saltB64) : crypto.getRandomValues(new Uint8Array(16));
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  const aesKey = await crypto.subtle.deriveKey(
+    {name:'PBKDF2',salt,iterations,hash:'SHA-256'},
+    baseKey, {name:'AES-GCM',length:256}, true, ['encrypt','decrypt']
+  );
+  return { key:aesKey, saltB64:b64e(salt) };
+}
+async function exportRaw(key){ return new Uint8Array(await crypto.subtle.exportKey('raw', key)); }
+async function hashPassword(password, saltB64){
+  const {key} = await deriveKey(password, saltB64);
+  const raw = await exportRaw(key);
+  return b64e(raw);
+}
+async function aesEncrypt(key, dataBytes){
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name:'AES-GCM',iv}, key, dataBytes);
+  const out = new Uint8Array(iv.byteLength + ct.byteLength);
+  out.set(iv,0); out.set(new Uint8Array(ct), iv.byteLength);
+  return b64e(out);
+}
+async function aesDecrypt(key, b64){
+  const data = b64d(b64);
+  const iv = data.slice(0,12), ct = data.slice(12);
+  const pt = await crypto.subtle.decrypt({name:'AES-GCM',iv}, key, ct);
+  return new Uint8Array(pt);
+}
+
+/* =========================
+   Offline Auth & Registry
+   ========================= */
+let currentUser = null;     // { username, role }
+let currentDataKey = null;  // CryptoKey for this user's vault
+let adminMasterKey = null;  // CryptoKey (derived from admin password)
+
+function loadUsers(){ return getLS('app.users', []); }
+function saveUsers(u){ setLS('app.users', u); }
+
+async function ensureAdminSetup(){
+  const users = loadUsers();
+  if (users.find(u=>u.role==='admin')) { alert('Admin is already set.'); return; }
+  if (!confirm('No admin exists. Create an admin now?')) return;
+  const username = prompt('Admin username:');
+  const password = prompt('Admin master password (store it safely):');
+  if (!username || !password) { alert('Cancelled'); return; }
+  const {key:adminKey,saltB64} = await deriveKey(password);
+  const pwdHash = await hashPassword(password, saltB64);
+
+  // Create admin personal dataKey & empty vault
+  const rawDataKey = crypto.getRandomValues(new Uint8Array(32));
+  const dataKey = await crypto.subtle.importKey('raw', rawDataKey, {name:'AES-GCM'}, true, ['encrypt','decrypt']);
+  const byUser = await aesEncrypt(adminKey, rawDataKey);
+  const byAdmin = byUser;
+  users.push({ username, role:'admin', salt:saltB64, pwdHash, wrappedDataKey:{byUser, byAdmin} });
+  saveUsers(users);
+  setLS(`vault.${username}`, await aesEncrypt(dataKey, enc.encode(JSON.stringify({channels:[],history:{}}))));
+  alert('Admin created. Please log in as admin.');
+}
+
+async function signupUser(){
+  const username = prompt('New username (team member name):');
+  const password = prompt('Password:');
+  if (!username || !password) return;
+  const users = loadUsers();
+  if (users.some(u=>u.username===username)) return alert('Username already exists.');
+
+  const {key:userKey,saltB64} = await deriveKey(password);
+  const pwdHash = await hashPassword(password, saltB64);
+
+  // Data key for this user
+  const rawDataKey = crypto.getRandomValues(new Uint8Array(32));
+  const dataKey = await crypto.subtle.importKey('raw', rawDataKey, {name:'AES-GCM'}, true, ['encrypt','decrypt']);
+  const byUser = await aesEncrypt(userKey, rawDataKey);
+
+  // If admin is currently logged in, attach admin wrap now; else null (attach later)
+  let byAdmin = null;
+  if (adminMasterKey) byAdmin = await aesEncrypt(adminMasterKey, rawDataKey);
+
+  users.push({ username, role:'user', salt:saltB64, pwdHash, wrappedDataKey:{byUser, byAdmin} });
+  saveUsers(users);
+  setLS(`vault.${username}`, await aesEncrypt(dataKey, enc.encode(JSON.stringify({channels:[],history:{}}))));
+  alert('Signup complete. Now log in.');
+}
+
+async function loginUser(){
+  const username = prompt('Username:');
+  const password = prompt('Password:');
+  if (!username || !password) return;
+  const users = loadUsers();
+  const u = users.find(x=>x.username===username);
+  if (!u) return alert('User not found.');
+
+  const pwdHash = await hashPassword(password, u.salt);
+  if (pwdHash !== u.pwdHash) return alert('Wrong password.');
+
+  const {key:userKey} = await deriveKey(password, u.salt);
+  const rawDataKey = await aesDecrypt(userKey, u.wrappedDataKey.byUser);
+  currentDataKey = await crypto.subtle.importKey('raw', rawDataKey, {name:'AES-GCM'}, true, ['encrypt','decrypt']);
+  currentUser = { username:u.username, role:u.role };
+  adminMasterKey = (u.role==='admin') ? userKey : null;
+
+  document.getElementById('whoami').textContent = `${u.username} (${u.role})`;
+  document.getElementById('btn-logout').style.display = 'inline-block';
+  document.getElementById('btn-login').style.display = 'none';
+  document.getElementById('btn-signup').style.display = 'none';
+  document.getElementById('btn-admin-users').style.display = (u.role==='admin')?'inline-block':'none';
+
+  await loadAppDataForCurrentUser();
+  alert(`Logged in: ${u.username} (${u.role})`);
+}
+
+function logoutUser(){
+  currentUser = null; currentDataKey = null; adminMasterKey = null;
+  document.getElementById('whoami').textContent = 'Not signed in';
+  document.getElementById('btn-logout').style.display = 'none';
+  document.getElementById('btn-login').style.display = 'inline-block';
+  document.getElementById('btn-signup').style.display = 'inline-block';
+  document.getElementById('btn-admin-users').style.display = 'none';
+  document.getElementById('daily-tracker').innerHTML = makeDailyHTML();
+  document.getElementById('manage-channels').innerHTML = makeManageHTML();
+  document.getElementById('reports').innerHTML = makeReportsHTML(false);
+  document.getElementById('data-management').innerHTML = makeDataHTML();
+}
+
+/* =========================
+   App State & Rendering
+   ========================= */
+let appData = { channels:[], history:{} }; // decrypted in-memory
+let saveTimer=null;
+
+function makeDailyHTML(){
+  return `<div class="card">
+    <h2>Today's Task Progress</h2>
+    <div style="display:flex;justify-content:center;align-items:center;gap:10px;margin-bottom:15px;">
+      <label for="date-picker"><b>Select Date:</b></label>
+      <input type="date" id="date-picker">
+    </div>
+    <div id="daily-channel-list" class="channel-list"></div>
+    <p class="muted" style="text-align:center;margin-top:10px">Please log in to start.</p>
+  </div>`;
+}
+function makeManageHTML(){
+  return `<div class="card">
+    <h2 id="form-heading">Add New Channel</h2>
+    <form id="add-channel-form">
+      <div class="grid-form">
+        <input type="text" id="channel-name" placeholder="Channel Name" required>
+        <input type="text" id="channel-niche" placeholder="Niche" required>
+        <input type="text" id="channel-lang" placeholder="Language" required>
+        <input type="number" id="channel-target" placeholder="Daily Target" min="1" required>
+      </div>
+      <div style="margin-top:15px;text-align:left">
+        <button type="submit" id="submit-btn" class="btn btn-add">Add Channel</button>
+        <button type="button" id="cancel-btn" class="btn btn-cancel" style="display:none">Cancel</button>
+      </div>
+    </form>
+  </div>
+  <div class="card">
+    <h2>Saved Channels</h2>
+    <div id="master-channel-list"></div>
+  </div>`;
+}
+function makeReportsHTML(isAdmin){
+  return `<div class="card">
+    <h2>Generate Report</h2>
+    <div class="report-filters">
+      <div><label for="start-date">Start Date:</label><input type="date" id="start-date"></div>
+      <div><label for="end-date">End Date:</label><input type="date" id="end-date"></div>
+      <div><label for="report-channel-select">Channel:</label><select id="report-channel-select"></select></div>
+      ${isAdmin?`<div><label for="report-user-select">User (Admin):</label><select id="report-user-select"></select></div>`:''}
+    </div>
+    <div style="text-align:center;margin-top:20px;display:flex;gap:10px;justify-content:center">
+      <button class="btn btn-report" id="btn-dl-txt">Download Report (.txt)</button>
+      <button class="btn btn-report" id="btn-dl-csv">Download for Excel (.csv)</button>
+    </div>
+  </div>`;
+}
+function makeDataHTML(){
+  return `<div class="card">
+    <h2>Backup / Restore (Encrypted)</h2>
+    <p>Use Export to take a backup (users + encrypted vaults). Use Import to restore.</p>
+    <div style="display:flex;gap:10px;margin-top:10px">
+      <button class="btn btn-data" id="btn-export">Export Backup</button>
+      <button class="btn btn-data" id="btn-import">Import Backup</button>
+      <input type="file" id="import-file" style="display:none" accept=".json">
+    </div>
+  </div>`;
+}
+
+function openTab(name){
+  document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
+  document.getElementById(name).classList.add('active');
+  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+  document.querySelector(`.tab-btn[data-tab="${name}"]`).classList.add('active');
+}
+
+function initStaticHTML(){
+  document.getElementById('daily-tracker').innerHTML = makeDailyHTML();
+  document.getElementById('manage-channels').innerHTML = makeManageHTML();
+  document.getElementById('reports').innerHTML = makeReportsHTML(false);
+  document.getElementById('data-management').innerHTML = makeDataHTML();
+
+  document.querySelectorAll('.tab-btn').forEach(btn=>{
+    btn.addEventListener('click', ()=> openTab(btn.getAttribute('data-tab')));
+  });
+}
+
+async function loadAppDataForCurrentUser(){
+  if (!currentUser || !currentDataKey) return;
+  const today = toYMD(new Date());
+  const isAdmin = currentUser.role==='admin';
+
+  document.getElementById('daily-tracker').innerHTML = makeDailyHTML();
+  document.getElementById('manage-channels').innerHTML = makeManageHTML();
+  document.getElementById('reports').innerHTML = makeReportsHTML(isAdmin);
+  document.getElementById('data-management').innerHTML = makeDataHTML();
+
+  document.getElementById('btn-dl-txt').addEventListener('click', ()=>downloadReport('txt'));
+  document.getElementById('btn-dl-csv').addEventListener('click', ()=>downloadReport('csv'));
+  document.getElementById('btn-export').addEventListener('click', exportBackup);
+  document.getElementById('btn-import').addEventListener('click', ()=>document.getElementById('import-file').click());
+  document.getElementById('import-file').addEventListener('change', importBackup);
+
+  const b64 = localStorage.getItem(`vault.${currentUser.username}`);
+  if (!b64){
+    appData = {channels:[],history:{}};
+  } else {
+    try{
+      const bytes = await aesDecrypt(currentDataKey, b64);
+      appData = JSON.parse(dec.decode(bytes));
+    }catch(e){ console.error('Decrypt failed',e); alert('Data decrypt failed.'); appData = {channels:[],history:{}}; }
+  }
+
+  const dp = document.getElementById('date-picker');
+  dp.value = today;
+  dp.addEventListener('change', e=>renderDailyView(e.target.value));
+
+  document.getElementById('add-channel-form').addEventListener('submit', handleFormSubmit);
+  document.getElementById('cancel-btn').addEventListener('click', cancelEdit);
+
+  if (isAdmin){ populateAdminUserList(); }
+
+  renderDailyView(today);
+  renderMasterChannelList();
+  populateChannelFilter();
+}
+
+function csvSafe(v){
+  if (v==null) return '""';
+  let s = String(v).replace(/"/g,'""');
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return `"${s}"`;
+}
+
+function downloadReport(format){
+  if (currentUser?.role==='admin'){
+    const sel = document.getElementById('report-user-select');
+    if (sel && sel.value && sel.value!=='self'){
+      return adminBuildAndDownloadUserReport(sel.value, format);
+    }
+  }
+  const startDateStr = document.getElementById('start-date').value;
+  const endDateStr = document.getElementById('end-date').value;
+  const selectedChannelId = document.getElementById('report-channel-select').value;
+  if (!startDateStr || !endDateStr) { alert('Please select both start and end dates.'); return; }
+  const start = parseYMD(startDateStr), end = parseYMD(endDateStr);
+  if (start > end) { alert('Start date must be before end date.'); return; }
+
+  let channelsToReport = appData.channels;
+  let channelNameForFile = "All_Channels";
+  if (selectedChannelId !== 'all'){
+    channelsToReport = appData.channels.filter(ch => ch.id === selectedChannelId);
+    channelNameForFile = (channelsToReport[0]?.name || 'Selected').replace(/\s/g,'_');
+  }
+  const defaultFileName = `Report_${currentUser.username}_${channelNameForFile}_${startDateStr}_to_${endDateStr}`;
+  let userFileName = prompt("File name (without .txt/.csv):", defaultFileName);
+  if (!userFileName) return;
+  userFileName = userFileName.replace(/[\/\\:*?"<>|]+/g,'_').slice(0,120);
+  const fileName = `${userFileName}.${format}`;
+
+  let fileContent = '';
+  if (format==='csv'){
+    fileContent = 'User,Date,Channel Name,Video Number,Upload Time,Daily Target,Daily Status\n';
+    let cur = new Date(start);
+    while (cur <= end){
+      const dateStr = toYMD(cur);
+      channelsToReport.forEach(channel=>{
+        const record = appData.history[dateStr]?.find(r=>r.id===channel.id);
+        const times = record ? record.uploadTimes : Array(channel.target).fill('');
+        const done = times.filter(t=>t).length;
+        let status = 'Pending'; if (done>=channel.target) status='Completed'; else if (done>0) status='In Progress';
+        for (let i=0;i<channel.target;i++){
+          fileContent += `${csvSafe(currentUser.username)},${dateStr},${csvSafe(channel.name)},${i+1},${csvSafe(times[i]||'N/A')},${channel.target},${csvSafe(status)}\n`;
+        }
+      });
+      cur.setDate(cur.getDate()+1);
+    }
+  } else {
+    fileContent = `Detailed Time Report (${currentUser.username}) from ${startDateStr} to ${endDateStr}\n\n`;
+    appData.channels.forEach(channel=>{
+      let totalVideos=0, daysCompleted=0, daily='';
+      let cur = new Date(start);
+      while (cur<=end){
+        const dateStr = toYMD(cur);
+        const rec = appData.history[dateStr]?.find(r=>r.id===channel.id);
+        const times = rec ? rec.uploadTimes : Array(channel.target).fill('');
+        const done = times.filter(t=>t).length;
+        let status = 'Pending'; if (done>=channel.target){ status='Completed'; daysCompleted++; } else if (done>0){ status='In Progress'; }
+        totalVideos += done;
+        daily += `\n--- Date: ${dateStr} | Status: ${status} ---\n`;
+        for (let i=0;i<channel.target;i++){ daily += `  - Video ${i+1} Time: ${times[i]||'Not Set'}\n`; }
+        cur.setDate(cur.getDate()+1);
+      }
+      fileContent += `========================================\nChannel: ${channel.name} | Daily Target: ${channel.target}\n========================================\n`;
+      fileContent += daily;
+      fileContent += `\n----------------------------------------\nSUMMARY for ${channel.name}:\n - Total Uploaded Videos: ${totalVideos}\n - Days Target Completed: ${daysCompleted}\n----------------------------------------\n\n`;
+    });
+  }
+  const blob = new Blob([fileContent], {type:`text/${format};charset=utf-8;`});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href=url; a.download=fileName; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+}
+
+async function adminBuildAndDownloadUserReport(targetUsername, format){
+  if (!currentUser || currentUser.role!=='admin') return alert('Admin only.');
+  const users = loadUsers();
+  const u = users.find(x=>x.username===targetUsername);
+  if (!u) return alert('User not found.');
+  if (!u.wrappedDataKey.byAdmin) return alert('Admin access is not attached to this user yet.');
+
+  const rawDataKey = await aesDecrypt(adminMasterKey, u.wrappedDataKey.byAdmin);
+  const dataKey = await crypto.subtle.importKey('raw', rawDataKey, {name:'AES-GCM'}, true, ['encrypt','decrypt']);
+  const vaultB64 = localStorage.getItem(`vault.${u.username}`);
+  if (!vaultB64) return alert('No data for this user.');
+  const bytes = await aesDecrypt(dataKey, vaultB64);
+  const payload = JSON.parse(dec.decode(bytes));
+
+  const startDateStr = document.getElementById('start-date').value;
+  const endDateStr = document.getElementById('end-date').value;
+  const channelSel = document.getElementById('report-channel-select').value;
+  if (!startDateStr || !endDateStr) { alert('Please select both dates.'); return; }
+  const start = parseYMD(startDateStr), end = parseYMD(endDateStr);
+  if (start > end) { alert('Start date must be before end date.'); return; }
+
+  let channelsToReport = payload.channels;
+  let channelNameForFile = "All_Channels";
+  if (channelSel !== 'all'){
+    channelsToReport = payload.channels.filter(ch=>ch.id===channelSel);
+    channelNameForFile = (channelsToReport[0]?.name || 'Selected').replace(/\s/g,'_');
+  }
+  const def = `Report_${u.username}_${channelNameForFile}_${startDateStr}_to_${endDateStr}`;
+  let fileBase = prompt('File name (without .txt/.csv):', def); if (!fileBase) return;
+  fileBase = fileBase.replace(/[\/\\:*?"<>|]+/g,'_').slice(0,120);
+  const fileName = `${fileBase}.${format}`;
+
+  let text='';
+  if (format==='csv'){
+    text = 'User,Date,Channel Name,Video Number,Upload Time,Daily Target,Daily Status\n';
+    let cur = new Date(start);
+    while(cur<=end){
+      const dateStr = toYMD(cur);
+      channelsToReport.forEach(ch=>{
+        const rec = payload.history[dateStr]?.find(r=>r.id===ch.id);
+        const times = rec ? rec.uploadTimes : Array(ch.target).fill('');
+        const done = times.filter(t=>t).length;
+        let status = 'Pending'; if (done>=ch.target) status='Completed'; else if (done>0) status='In Progress';
+        for (let i=0;i<ch.target;i++){
+          text += `${csvSafe(u.username)},${dateStr},${csvSafe(ch.name)},${i+1},${csvSafe(times[i]||'N/A')},${ch.target},${csvSafe(status)}\n`;
+        }
+      });
+      cur.setDate(cur.getDate()+1);
+    }
+  } else {
+    text = `Detailed Time Report (${u.username}) from ${startDateStr} to ${endDateStr}\n\n`;
+    payload.channels.forEach(ch=>{
+      let total=0, days=0, daily='';
+      let cur = new Date(start);
+      while(cur<=end){
+        const dateStr = toYMD(cur);
+        const rec = payload.history[dateStr]?.find(r=>r.id===ch.id);
+        const times = rec ? rec.uploadTimes : Array(ch.target).fill('');
+        const done = times.filter(t=>t).length;
+        let status='Pending'; if (done>=ch.target){status='Completed';days++;} else if (done>0){status='In Progress';}
+        total += done;
+        daily += `\n--- Date: ${dateStr} | Status: ${status} ---\n`;
+        for (let i=0;i<ch.target;i++){ daily += `  - Video ${i+1} Time: ${times[i]||'Not Set'}\n`; }
+        cur.setDate(cur.getDate()+1);
+      }
+      text += `========================================\nChannel: ${ch.name} | Daily Target: ${ch.target}\n========================================\n${daily}\n----------------------------------------\nSUMMARY for ${ch.name}:\n - Total Uploaded Videos: ${total}\n - Days Target Completed: ${days}\n----------------------------------------\n\n`;
+    });
+  }
+  const blob = new Blob([text], {type:`text/${format};charset=utf-8;`});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href=url; a.download=fileName; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+}
+
+async function attachAdminWrapToUser(targetUsername){
+  if (!currentUser || currentUser.role!=='admin') return alert('Admin only.');
+  const users = loadUsers();
+  const u = users.find(x=>x.username===targetUsername);
+  if (!u) return alert('User not found.');
+  if (u.wrappedDataKey.byAdmin){ alert('Admin access already attached.'); return; }
+
+  const pwd = prompt(`Enter '${u.username}' password to attach admin access (ask the user):`);
+  if (!pwd) return;
+  const {key:userKey} = await deriveKey(pwd, u.salt);
+  let rawDataKey;
+  try{
+    rawDataKey = await aesDecrypt(userKey, u.wrappedDataKey.byUser);
+  }catch(e){
+    return alert('Wrong password or unwrap failed.');
+  }
+  const byAdmin = await aesEncrypt(adminMasterKey, rawDataKey);
+  u.wrappedDataKey.byAdmin = byAdmin;
+  saveUsers(users);
+  alert('Admin access attached.');
+}
+
+function renderMasterChannelList(){
+  const master = document.getElementById('master-channel-list');
+  if (!currentUser){ master.innerHTML = '<p class="muted">Please log in.</p>'; return; }
+  master.innerHTML = '';
+  appData.channels.forEach(channel=>{
+    const item = document.createElement('div');
+    item.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:10px;border-bottom:1px solid #eee;';
+    const left = document.createElement('div');
+    const h4 = document.createElement('h4'); h4.textContent = channel.name;
+    const p = document.createElement('p'); p.style.cssText='margin:0;font-size:14px;color:#606770;';
+    p.textContent = `${channel.niche} | ${channel.lang} | Target: ${channel.target}`;
+    left.append(h4,p);
+    const right = document.createElement('div');
+    const be = document.createElement('button'); be.className='btn btn-edit'; be.type='button'; be.textContent='Edit';
+    be.addEventListener('click', ()=>editChannel(channel.id));
+    const bd = document.createElement('button'); bd.className='btn btn-delete'; bd.type='button'; bd.textContent='Delete';
+    bd.addEventListener('click', ()=>deleteChannel(channel.id));
+    right.append(be, document.createTextNode(' '), bd);
+    item.append(left,right);
+    master.appendChild(item);
+  });
+}
+
+function renderDailyView(date){
+  const list = document.getElementById('daily-channel-list');
+  if (!currentUser){ list.innerHTML = '<p class="muted" style="text-align:center">Please log in.</p>'; return; }
+  list.innerHTML = '';
+  if (!appData.history[date]) appData.history[date] = appData.channels.map(ch=>({id:ch.id, uploadTimes:Array(ch.target).fill('')}));
+  if (appData.channels.length===0){ list.innerHTML = '<p style="text-align:center;color:#606770;">Go to "Channels" and add a channel first.</p>'; saveDataEncrypted(); return; }
+
+  const dailyData = appData.history[date] || [];
+  appData.channels.forEach(channel=>{
+    let rec = dailyData.find(d=>d.id===channel.id);
+    if (!rec){ rec = {id:channel.id, uploadTimes:Array(channel.target).fill('')}; appData.history[date].push(rec); }
+    if (rec.uploadTimes.length !== channel.target){
+      rec.uploadTimes = Array(channel.target).fill('').map((_,i)=>rec.uploadTimes[i]||'');
+    }
+    const done = rec.uploadTimes.filter(t=>t).length;
+    let status='Pending', klass='status-pending';
+    if (done>=channel.target){ status='Completed'; klass='status-done'; }
+    else if (done>0){ status='In Progress'; klass='status-progress'; }
+
+    const item = document.createElement('div'); item.className='channel-item';
+    const left = document.createElement('div');
+    const h3 = document.createElement('h3'); h3.textContent = channel.name;
+    const p = document.createElement('p'); p.style.cssText='color:#606770;'; p.textContent = `Target: ${channel.target}`;
+    const badge = document.createElement('div'); badge.className = `status-badge ${klass}`; badge.textContent = status;
+    left.append(h3,p,badge);
+
+    const right = document.createElement('div'); right.className='time-inputs-container';
+    for (let i=0;i<channel.target;i++){
+      const grp = document.createElement('div'); grp.className='time-input-group';
+      const lab = document.createElement('label'); lab.textContent = `Video ${i+1} Time:`;
+      const inp = document.createElement('input'); inp.type='time'; inp.value = rec.uploadTimes[i] || '';
+      inp.addEventListener('input', (e)=> updateUploadTime(date, channel.id, i, e.target.value));
+      grp.append(lab, inp); right.appendChild(grp);
+    }
+    item.append(left,right); list.appendChild(item);
+  });
+  saveDataEncrypted();
+}
+
+let currentlyEditingId = null;
+function handleFormSubmit(e){
+  e.preventDefault(); if (!currentUser) return alert('Please log in.');
+  const formData = {
+    name: document.getElementById('channel-name').value.trim(),
+    niche: document.getElementById('channel-niche').value.trim(),
+    lang: document.getElementById('channel-lang').value.trim(),
+    target: Math.max(1, parseInt(document.getElementById('channel-target').value,10)||1)
+  };
+  if (currentlyEditingId){
+    const ch = appData.channels.find(c=>c.id===currentlyEditingId);
+    Object.assign(ch, formData);
+  } else {
+    const newId = (crypto.randomUUID ? crypto.randomUUID() : 'ch_'+Date.now());
+    appData.channels.push({...formData, id:newId});
+  }
+  saveDataEncrypted();
+  renderMasterChannelList();
+  populateChannelFilter();
+  renderDailyView(document.getElementById('date-picker').value);
+  cancelEdit();
+}
+function editChannel(id){
+  const ch = appData.channels.find(c=>c.id===id); if(!ch) return;
+  document.getElementById('channel-name').value = ch.name;
+  document.getElementById('channel-niche').value = ch.niche;
+  document.getElementById('channel-lang').value = ch.lang;
+  document.getElementById('channel-target').value = ch.target;
+  document.getElementById('form-heading').innerText = 'Edit Channel';
+  const sb = document.getElementById('submit-btn'); sb.innerText='Update Channel'; sb.className='btn btn-update';
+  document.getElementById('cancel-btn').style.display='inline-block';
+  currentlyEditingId = id; window.scrollTo({top:0,behavior:'smooth'});
+}
+function cancelEdit(){
+  currentlyEditingId = null;
+  document.getElementById('add-channel-form').reset();
+  document.getElementById('form-heading').innerText = 'Add New Channel';
+  const sb = document.getElementById('submit-btn'); sb.innerText='Add Channel'; sb.className='btn btn-add';
+  document.getElementById('cancel-btn').style.display='none';
+}
+function deleteChannel(id){
+  if (!confirm('Delete this channel and its daily history?')) return;
+  appData.channels = appData.channels.filter(c=>c.id!==id);
+  for (const dt in appData.history){ appData.history[dt] = appData.history[dt].filter(r=>r.id!==id); }
+  saveDataEncrypted();
+  renderMasterChannelList();
+  populateChannelFilter();
+  renderDailyView(document.getElementById('date-picker').value);
+}
+
+function updateUploadTime(date, channelId, idx, val){
+  const rec = appData.history[date]?.find(d=>d.id===channelId);
+  if (rec){ rec.uploadTimes[idx]=val; saveDataEncrypted(); }
+}
+
+function populateChannelFilter(){
+  const sel = document.getElementById('report-channel-select');
+  if (!sel) return;
+  sel.innerHTML = '';
+  const optAll = document.createElement('option'); optAll.value='all'; optAll.textContent='All Channels'; sel.appendChild(optAll);
+  appData.channels.forEach(ch=>{
+    const o = document.createElement('option'); o.value=ch.id; o.textContent=ch.name; sel.appendChild(o);
+  });
+}
+
+function saveDataEncrypted(){
+  if (!currentUser || !currentDataKey) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async ()=>{
+    try{
+      const b = enc.encode(JSON.stringify(appData));
+      const b64 = await aesEncrypt(currentDataKey, b);
+      localStorage.setItem(`vault.${currentUser.username}`, b64);
+    }catch(e){ console.error('Encrypt save failed',e); }
+  }, 150);
+}
+
+/* =========================
+   Admin Utilities (UI)
+   ========================= */
+function populateAdminUserList(){
+  const sel = document.getElementById('report-user-select');
+  if (!sel) return;
+  const users = loadUsers();
+  sel.innerHTML = '';
+  const selfOpt = document.createElement('option'); selfOpt.value='self'; selfOpt.textContent='(Self)'; sel.appendChild(selfOpt);
+  users.forEach(u=>{
+    const o = document.createElement('option'); o.value=u.username; o.textContent = `${u.username} (${u.role})`; sel.appendChild(o);
+  });
+  const reportsCard = sel.closest('.card');
+  if (reportsCard && !document.getElementById('btn-attach-admin')){
+    const btn = document.createElement('button'); btn.id='btn-attach-admin'; btn.type='button'; btn.className='btn btn-edit'; btn.style.marginTop='10px'; btn.textContent='Attach Admin Access to Selected User';
+    btn.addEventListener('click', ()=>{
+      const u = sel.value; if (u==='self') return alert('Select a user (not self).');
+      attachAdminWrapToUser(u);
+    });
+    reportsCard.appendChild(btn);
+  }
+}
+
+function adminListUsers(){
+  if (!currentUser || currentUser.role!=='admin') return alert('Admin only.');
+  const users = loadUsers();
+  alert('Users:\n' + users.map(u=>`• ${u.username} (${u.role}) ${u.wrappedDataKey.byAdmin?'[admin-ok]':'[admin-pending]'}`).join('\n'));
+}
+
+/* =========================
+   Backup / Restore (encrypted)
+   ========================= */
+function exportBackup(){
+  const dump = {};
+  dump['app.users'] = loadUsers();
+  for (let i=0;i<localStorage.length;i++){
+    const k = localStorage.key(i);
+    if (k && (k.startsWith('vault.') || k==='app.users')) dump[k] = localStorage.getItem(k);
+  }
+  const blob = new Blob([JSON.stringify(dump,null,2)], {type:'application/json'});
+  const a = document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='yt_offline_backup.json'; document.body.appendChild(a); a.click(); a.remove();
+}
+function importBackup(evt){
+  const file = evt.target.files[0]; if (!file) return;
+  const fr = new FileReader();
+  fr.onload = e=>{
+    try{
+      const data = JSON.parse(e.target.result);
+      if (!data || !data['app.users']) return alert('Invalid backup.');
+      if (!confirm('Import will overwrite current data. Proceed?')) return;
+      const toDelete = [];
+      for (let i=0;i<localStorage.length;i++){
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('vault.') || k==='app.users')) toDelete.push(k);
+      }
+      toDelete.forEach(k=>localStorage.removeItem(k));
+      setLS('app.users', data['app.users']);
+      Object.keys(data).forEach(k=>{
+        if (k.startsWith('vault.')){
+          localStorage.setItem(k, data[k]);
+        }
+      });
+      alert('Import successful. Please log in again.');
+      location.reload();
+    }catch(err){ alert('Import error.'); console.error(err); }
+  };
+  fr.readAsText(file);
+}
+
+/* =========================
+   Boot
+   ========================= */
+document.addEventListener('DOMContentLoaded', ()=>{
+  initStaticHTML();
+
+  document.getElementById('btn-setup-admin').addEventListener('click', ensureAdminSetup);
+  document.getElementById('btn-signup').addEventListener('click', signupUser);
+  document.getElementById('btn-login').addEventListener('click', loginUser);
+  document.getElementById('btn-logout').addEventListener('click', logoutUser);
+  document.getElementById('btn-admin-users').addEventListener('click', adminListUsers);
+
+  const dp = document.getElementById('date-picker');
+  if (dp) dp.value = toYMD(new Date());
+});
+</script>
+
+</body>
+</html>
